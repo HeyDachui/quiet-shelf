@@ -22,7 +22,7 @@
     "verify": "npm run security:secrets && npm run typecheck && npm test && npm run test:e2e && npm audit --audit-level=moderate"
   },
   "dependencies": {
-    "csv-parse": "6.2.1"
+    "csv-parse": "7.0.1"
   },
   "overrides": {
     "fast-uri": "3.1.4"
