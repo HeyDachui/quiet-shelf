@@ -1,0 +1,106 @@
+import { _electron as electron } from 'playwright'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const root = path.resolve(import.meta.dirname, '..')
+const output = path.join(root, 'output', 'playwright')
+const executablePath = process.env.QUIET_SHELF_EXE
+const userData = path.join(root, 'output', 'qa-userdata-v4-auto-scroll-usability')
+fs.mkdirSync(output, { recursive: true })
+fs.mkdirSync(userData, { recursive: true })
+const report = { createdAt: new Date().toISOString(), checks: [], screenshots: [], consoleErrors: [] }
+const check = (name, ok, detail = '') => report.checks.push({ name, ok, detail })
+let app
+
+try {
+  const { ELECTRON_RUN_AS_NODE: _ignored, ...cleanEnv } = process.env
+  app = await electron.launch({ ...(executablePath ? { executablePath } : { cwd: root }), args: [...(executablePath ? [] : ['.']), `--user-data-dir=${userData}`, '--disable-gpu', '--disable-gpu-compositing', '--in-process-gpu', '--enable-logging=stderr'], env: { ...cleanEnv, QUIET_SHELF_E2E: '1', ELECTRON_ENABLE_LOGGING: '1' }, timeout: 30000 })
+  app.process().stderr?.on('data', value => { report.consoleErrors.push(`main: ${String(value).trim()}`) })
+  const page = await app.firstWindow()
+  page.on('console', message => { if (message.type() === 'error') report.consoleErrors.push(message.text()) })
+  page.on('pageerror', error => report.consoleErrors.push(error.message))
+  const shot = async name => { const target = path.join(output, name); await page.screenshot({ path: target, type: 'png' }); report.screenshots.push(target) }
+
+  await page.waitForSelector('.library-page', { timeout: 60000 })
+  check('筛选默认展开', await page.locator('.filter-drawer').isVisible())
+  check('语言分类为中文英语其他语言', JSON.stringify(await page.locator('.filter-drawer label').nth(1).locator('option').allTextContents()) === JSON.stringify(['全部语言', '中文', '英语', '其他语言']))
+  await shot('v4-01-library-language-filter.png')
+
+  await page.locator('.search-box input').fill('沉思录')
+  await page.locator('.book-tile').first().click()
+  await page.waitForSelector('.book-article', { timeout: 30000 })
+  check('排版入口为简洁图标且紧贴正文区', await page.locator('.reader-stage-tools').getByRole('button', { name: '阅读排版和自动阅读' }).isVisible())
+  check('分栏连接是可识别拖拽把手', await page.getByRole('separator', { name: '拖动调整笔记栏宽度' }).isVisible())
+  await page.locator('.reader-stage-tools').getByRole('button', { name: '阅读排版和自动阅读' }).click()
+  const textAuto = page.locator('.auto-reading-row select')
+  await textAuto.selectOption('scroll')
+  await page.locator('.auto-reading-row input[type="number"]').fill('5')
+  await page.waitForTimeout(140)
+  check('文字自动滑动速度可自定义并保存', await page.evaluate(() => localStorage.getItem('qread:auto-turn-seconds') === '5'))
+  const article = page.locator('.book-article')
+  const beforeText = await article.evaluate(node => node.scrollTop)
+  await page.waitForTimeout(1300)
+  const afterText = await article.evaluate(node => node.scrollTop)
+  check('文字会连续自动滑动', afterText > beforeText + 20, `${beforeText} -> ${afterText}`)
+  await article.dispatchEvent('wheel', { deltaY: 120 })
+  await page.waitForTimeout(160)
+  check('手动滚轮会暂停文字自动滑动', await page.evaluate(() => localStorage.getItem('qread:text-auto-turn') === 'false'))
+  const textFontBefore = await article.evaluate(node => Number.parseFloat(getComputedStyle(node).fontSize))
+  await article.dispatchEvent('wheel', { deltaY: -100, ctrlKey: true })
+  await page.waitForTimeout(120)
+  check('Ctrl 加滚轮可放大文字', await article.evaluate(node => Number.parseFloat(getComputedStyle(node).fontSize)) > textFontBefore)
+  await textAuto.selectOption('page')
+  await page.locator('.auto-reading-row input[type="number"]').fill('3')
+  check('文字可选择自动翻页', await page.evaluate(() => localStorage.getItem('qread:text-auto-mode') === 'page'))
+  await shot('v4-02-text-reader-controls.png')
+
+  await page.locator('.reader-head .icon-button').first().click()
+  await page.waitForSelector('.library-page')
+  await page.locator('.search-box input').fill('Vuelvete Imparable')
+  await page.locator('.filter-drawer select').first().selectOption('PDF')
+  await page.locator('.book-tile').first().click()
+  await page.waitForSelector('.pdf-open-confirm', { timeout: 30000 })
+  await page.getByRole('button', { name: '打开阅读' }).click()
+  await page.waitForSelector('.pdf-reader', { timeout: 30000 })
+  await page.waitForSelector('.pdf-page canvas', { timeout: 30000 })
+  const pdfAuto = page.locator('.pdf-auto-mode select')
+  check('PDF 自动阅读方式可选择', await pdfAuto.isVisible())
+  await pdfAuto.selectOption('scroll')
+  await page.locator('.pdf-auto-turn input[type="number"]').fill('4')
+  await page.waitForTimeout(140)
+  check('PDF 自动滑动速度可自定义并保存', await page.evaluate(() => localStorage.getItem('qread:auto-turn-seconds') === '4'))
+  const scroll = page.locator('.pdf-scroll')
+  const beforePdf = await scroll.evaluate(node => node.scrollTop)
+  await page.waitForTimeout(1300)
+  const afterPdf = await scroll.evaluate(node => node.scrollTop)
+  check('PDF 会连续自动滑动', afterPdf > beforePdf + 20, `${beforePdf} -> ${afterPdf}`)
+  const scrollBox = await scroll.boundingBox()
+  if (!scrollBox) throw new Error('未找到 PDF 阅读区域')
+  await page.mouse.move(scrollBox.x + scrollBox.width / 2, scrollBox.y + Math.min(180, scrollBox.height / 2))
+  await page.mouse.wheel(0, 120)
+  await page.waitForTimeout(160)
+  check('手动滚轮会暂停 PDF 自动滑动', await page.evaluate(() => localStorage.getItem('qread:pdf-auto-turn') === 'false'))
+  const zoomBefore = await page.evaluate(() => Number(localStorage.getItem('qread:pdf-zoom') || 1))
+  await page.keyboard.down('Control')
+  await page.mouse.wheel(0, -100)
+  await page.keyboard.up('Control')
+  await page.waitForTimeout(120)
+  check('Ctrl 加滚轮可放大 PDF', await page.evaluate(value => Number(localStorage.getItem('qread:pdf-zoom') || 1) > value, zoomBefore))
+  await pdfAuto.selectOption('page')
+  check('PDF 可选择自动翻页', await page.evaluate(() => localStorage.getItem('qread:pdf-auto-mode') === 'page'))
+  check('PDF 只保留当前位置附近的画布', await page.locator('.pdf-page canvas').count() <= 5, String(await page.locator('.pdf-page canvas').count()))
+  await shot('v4-03-pdf-auto-scroll.png')
+
+  check('无控制台错误', report.consoleErrors.length === 0, report.consoleErrors.join('\n'))
+  report.ok = report.checks.every(item => item.ok)
+  fs.writeFileSync(path.join(output, 'v4-auto-scroll-usability-report.json'), JSON.stringify(report, null, 2))
+  console.log(JSON.stringify(report, null, 2))
+  if (!report.ok) process.exitCode = 1
+} catch (error) {
+  report.fatal = error?.stack || String(error)
+  fs.writeFileSync(path.join(output, 'v4-auto-scroll-usability-report.json'), JSON.stringify(report, null, 2))
+  console.log(JSON.stringify(report, null, 2))
+  process.exitCode = 1
+} finally {
+  if (app) await app.close().catch(() => {})
+}
